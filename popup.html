@@ -41,7 +41,63 @@
       <button id="tabCaptions" class="tab" type="button" role="tab" aria-selected="true" aria-controls="captionList">Captions</button>
       <button id="tabPeople" class="tab" type="button" role="tab" aria-selected="false" aria-controls="captionList">People</button>
       <button id="tabChat" class="tab" type="button" role="tab" aria-selected="false" aria-controls="captionList">Chat</button>
+      <button id="tabJoin" class="tab" type="button" role="tab" aria-selected="false" aria-controls="joinPanel">Join</button>
     </div>
+
+    <section id="joinPanel" class="join-panel" hidden>
+      <label class="field">
+        <span>Google Meet link</span>
+        <input id="meetLinkInput" type="url" placeholder="https://meet.google.com/abc-defg-hij" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>Join time</span>
+        <input id="joinTimeInput" type="datetime-local">
+      </label>
+      <div class="join-actions">
+        <button id="saveJoinBtn" class="btn btn-secondary" type="button">Save</button>
+        <button id="runJoinBtn" class="btn btn-primary" type="button">Run</button>
+        <button id="stopJoinBtn" class="btn btn-danger" type="button">Stop</button>
+      </div>
+      <div class="countdown-box" aria-live="polite">
+        <span class="countdown-label">Countdown</span>
+        <strong id="countdownText">Not scheduled</strong>
+      </div>
+      <p class="join-note">Save the link and time once. Next time, press Run. Chrome must stay open. At that time the saved Meet link opens and Join is clicked.</p>
+
+      <div class="chat-auto">
+        <label class="mute-row" for="autoChatToggle">
+          <span class="mute-copy">
+            <span class="mute-title">Auto chat</span>
+            <span class="mute-hint">Send saved text in the saved Meet room</span>
+          </span>
+          <input id="autoChatToggle" type="checkbox" role="switch" aria-label="Auto chat">
+        </label>
+        <label class="field">
+          <span>Message</span>
+          <textarea id="autoChatText" rows="2" maxlength="1000" placeholder="Text to send in Meet chat"></textarea>
+        </label>
+        <div class="chat-rule-row">
+          <label class="field">
+            <span>When</span>
+            <select id="autoChatWhen">
+              <option value="join">When joining</option>
+              <option value="after">After minutes</option>
+              <option value="clock">At time</option>
+            </select>
+          </label>
+          <label class="field" id="autoChatMinutesField" hidden>
+            <span>Minutes</span>
+            <input id="autoChatMinutes" type="number" min="0" max="720" value="5">
+          </label>
+          <label class="field" id="autoChatClockField" hidden>
+            <span>Time</span>
+            <input id="autoChatClock" type="time">
+          </label>
+        </div>
+        <button id="addChatRuleBtn" class="btn btn-secondary" type="button">Add message</button>
+        <div id="chatRuleList" class="chat-rule-list"></div>
+      </div>
+    </section>
 
     <main class="preview-wrapper">
       <div class="preview-header">

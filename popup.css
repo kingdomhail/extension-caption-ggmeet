@@ -27,7 +27,7 @@
 
 body {
   width: 390px;
-  min-height: 460px;
+  min-height: 520px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   background: var(--bg);
   color: var(--text);
@@ -39,7 +39,7 @@ body {
   position: relative;
   display: flex;
   flex-direction: column;
-  height: 500px;
+  height: 560px;
   padding: 14px;
   gap: 10px;
 }
@@ -211,7 +211,7 @@ body {
 
 .tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(4, 1fr);
   gap: 4px;
   padding: 3px;
   background: var(--surface);
@@ -555,4 +555,149 @@ img.avatar {
 .toast.show {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+}
+
+.preview-wrapper[hidden],
+.join-panel[hidden] {
+  display: none;
+}
+
+.join-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.field span {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
+.field input,
+.field select,
+.field textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 8px;
+  font: inherit;
+  color: var(--text);
+  background: #fff;
+}
+
+.field textarea {
+  resize: vertical;
+  min-height: 48px;
+}
+
+.join-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+}
+
+.join-actions .btn-primary {
+  width: auto;
+}
+
+.countdown-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #e8f1fd;
+  color: var(--primary);
+}
+
+.countdown-label {
+  font-size: 11px;
+  font-weight: 650;
+}
+
+#countdownText {
+  font-size: 16px;
+  letter-spacing: 0.3px;
+}
+
+.join-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.chat-auto {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.chat-rule-row {
+  display: grid;
+  grid-template-columns: 1.3fr 0.9fr;
+  gap: 8px;
+}
+
+.chat-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-rule {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+
+.chat-rule-copy {
+  min-width: 0;
+}
+
+.chat-rule-when {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chat-rule-text {
+  display: block;
+  font-size: 12px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.chat-rule button {
+  border: 0;
+  background: transparent;
+  color: var(--danger);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  flex-shrink: 0;
 }

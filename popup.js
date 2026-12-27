@@ -10,6 +10,8 @@
   const CHAT_PREFIX = 'meet_chat_';
   const LAST_ROOM_KEY = 'meet_captions_last_room';
   const KEEP_MUTED_KEY = 'meet_keep_muted';
+  const SCHEDULE_KEY = 'meet_join_schedule';
+  const AUTO_CHAT_KEY = 'meet_auto_chat';
   const MAX_PREVIEW_ITEMS = 120;
   const IGNORED_PATH_SEGMENTS = new Set([
     'landing',
@@ -27,6 +29,8 @@
   const statusDotEl = document.getElementById('statusDot');
   const statusTextEl = document.getElementById('statusText');
   const statusHintEl = document.getElementById('statusHint');
+  const previewWrapperEl = document.querySelector('.preview-wrapper');
+  const joinPanelEl = document.getElementById('joinPanel');
   const captionListEl = document.getElementById('captionList');
   const emptyStateEl = document.getElementById('emptyState');
   const emptyTitleEl = document.getElementById('emptyTitle');
@@ -43,7 +47,8 @@
   const tabButtons = {
     captions: document.getElementById('tabCaptions'),
     people: document.getElementById('tabPeople'),
-    chat: document.getElementById('tabChat')
+    chat: document.getElementById('tabChat'),
+    join: document.getElementById('tabJoin')
   };
   const copyBtn = document.getElementById('copyBtn');
   const copyBtnLabel = document.getElementById('copyBtnLabel');
@@ -52,6 +57,21 @@
   const clearBtnLabel = document.getElementById('clearBtnLabel');
   const toastEl = document.getElementById('toast');
   const keepMutedToggle = document.getElementById('keepMutedToggle');
+  const meetLinkInput = document.getElementById('meetLinkInput');
+  const joinTimeInput = document.getElementById('joinTimeInput');
+  const saveJoinBtn = document.getElementById('saveJoinBtn');
+  const runJoinBtn = document.getElementById('runJoinBtn');
+  const stopJoinBtn = document.getElementById('stopJoinBtn');
+  const countdownTextEl = document.getElementById('countdownText');
+  const autoChatToggle = document.getElementById('autoChatToggle');
+  const autoChatText = document.getElementById('autoChatText');
+  const autoChatWhen = document.getElementById('autoChatWhen');
+  const autoChatMinutes = document.getElementById('autoChatMinutes');
+  const autoChatClock = document.getElementById('autoChatClock');
+  const autoChatMinutesField = document.getElementById('autoChatMinutesField');
+  const autoChatClockField = document.getElementById('autoChatClockField');
+  const addChatRuleBtn = document.getElementById('addChatRuleBtn');
+  const chatRuleListEl = document.getElementById('chatRuleList');
 
   // State
   let activeTabId = null;
@@ -67,6 +87,9 @@
   let clearConfirmTimer = null;
   let toastTimer = null;
   let copyFeedbackTimer = null;
+  let joinSchedule = null;
+  let autoChat = { enabled: false, rules: [] };
+  let countdownTimer = null;
 
   /**
    * Extract Google Meet room code from URL
@@ -86,6 +109,53 @@
     } catch {
       return null;
     }
+  }
+
+  function normalizeMeetUrl(raw) {
+    let text = String(raw || '').trim();
+    if (!text) return null;
+    if (!/^https?:\/\//i.test(text)) text = `https://${text}`;
+    const roomId = getRoomIdFromUrl(text);
+    return roomId ? `https://meet.google.com/${roomId}` : null;
+  }
+
+  function toDatetimeLocalValue(ms) {
+    const date = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function formatCountdown(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+  }
+
+  function storageGet(keys) {
+    return new Promise((resolve) => {
+      chrome.storage.local.get(keys, (result) => resolve(result || {}));
+    });
+  }
+
+  function storageSet(values) {
+    return new Promise((resolve) => {
+      chrome.storage.local.set(values, () => resolve());
+    });
+  }
+
+  function sendRuntimeMessage(payload) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(payload, (response) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(response || null);
+      });
+    });
   }
 
   /**
@@ -365,16 +435,19 @@
       people: currentPeople.length,
       chat: currentChat.length
     };
-    const labels = { captions: 'Captions', people: 'People', chat: 'Chat' };
+    const labels = { captions: 'Captions', people: 'People', chat: 'Chat', join: 'Join' };
     for (const key of Object.keys(tabButtons)) {
       const button = tabButtons[key];
       const count = counts[key];
       button.textContent = count > 0 ? `${labels[key]} ${count}` : labels[key];
       button.setAttribute('aria-selected', activePanel === key ? 'true' : 'false');
     }
-    captionActionsEl.hidden = activePanel !== 'captions';
-    peopleActionsEl.hidden = activePanel !== 'people';
-    chatActionsEl.hidden = activePanel !== 'chat';
+    const joinActive = activePanel === 'join';
+    previewWrapperEl.hidden = joinActive;
+    joinPanelEl.hidden = !joinActive;
+    captionActionsEl.hidden = joinActive || activePanel !== 'captions';
+    peopleActionsEl.hidden = joinActive || activePanel !== 'people';
+    chatActionsEl.hidden = joinActive || activePanel !== 'chat';
     const peopleEmpty = currentPeople.length === 0;
     peoplePdfBtn.disabled = peopleEmpty;
     peopleExcelBtn.disabled = peopleEmpty;
@@ -383,9 +456,150 @@
   }
 
   function renderPanel(stickToBottom) {
+    if (activePanel === 'join') {
+      renderJoinPanel();
+      return;
+    }
     if (activePanel === 'people') renderPeople();
     else if (activePanel === 'chat') renderChat(stickToBottom);
     else renderCaptions(stickToBottom);
+  }
+
+  function ruleWhenLabel(rule) {
+    if (rule.when === 'after') return `After ${rule.minutes} min`;
+    if (rule.when === 'clock') return `At ${rule.time}`;
+    return 'When joining';
+  }
+
+  function renderChatRules() {
+    chatRuleListEl.innerHTML = '';
+    if (!autoChat.rules.length) {
+      const empty = document.createElement('p');
+      empty.className = 'join-note';
+      empty.textContent = 'No chat messages yet.';
+      chatRuleListEl.appendChild(empty);
+      return;
+    }
+
+    for (const rule of autoChat.rules) {
+      const row = document.createElement('div');
+      row.className = 'chat-rule';
+
+      const copy = document.createElement('div');
+      copy.className = 'chat-rule-copy';
+      const when = document.createElement('span');
+      when.className = 'chat-rule-when';
+      when.textContent = ruleWhenLabel(rule);
+      const text = document.createElement('span');
+      text.className = 'chat-rule-text';
+      text.textContent = rule.text;
+      copy.appendChild(when);
+      copy.appendChild(text);
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = 'Remove';
+      remove.addEventListener('click', () => {
+        autoChat.rules = autoChat.rules.filter((item) => item.id !== rule.id);
+        saveAutoChat();
+      });
+
+      row.appendChild(copy);
+      row.appendChild(remove);
+      chatRuleListEl.appendChild(row);
+    }
+  }
+
+  function renderCountdown() {
+    if (joinSchedule && joinSchedule.running && joinSchedule.joinAt) {
+      const left = Number(joinSchedule.joinAt) - Date.now();
+      countdownTextEl.textContent = left > 0 ? formatCountdown(left) : 'Opening Meet...';
+      return;
+    }
+    if (joinSchedule && joinSchedule.lastResult === 'opened') {
+      countdownTextEl.textContent = 'Meet opened';
+      return;
+    }
+    if (joinSchedule && joinSchedule.lastResult === 'missed') {
+      countdownTextEl.textContent = 'Missed';
+      return;
+    }
+    if (joinSchedule && joinSchedule.joinAt) {
+      countdownTextEl.textContent = 'Saved';
+      return;
+    }
+    countdownTextEl.textContent = 'Not scheduled';
+  }
+
+  function renderJoinPanel() {
+    autoChatToggle.checked = Boolean(autoChat.enabled);
+    const when = autoChatWhen.value;
+    autoChatMinutesField.hidden = when !== 'after';
+    autoChatClockField.hidden = when !== 'clock';
+    renderChatRules();
+    renderCountdown();
+    stopJoinBtn.disabled = !(joinSchedule && joinSchedule.running);
+  }
+
+  function startCountdownTicker() {
+    if (countdownTimer) return;
+    countdownTimer = setInterval(() => {
+      if (activePanel === 'join') renderCountdown();
+    }, 1000);
+  }
+
+  async function saveJoinForm() {
+    const url = normalizeMeetUrl(meetLinkInput.value);
+    const joinAt = joinTimeInput.value ? new Date(joinTimeInput.value).getTime() : NaN;
+    if (!url) {
+      showToast('Enter a valid Google Meet link');
+      return null;
+    }
+    if (!Number.isFinite(joinAt)) {
+      showToast('Choose a join time');
+      return null;
+    }
+
+    const next = {
+      ...(joinSchedule || {}),
+      url,
+      joinAt,
+      timeLocal: joinTimeInput.value,
+      running: Boolean(joinSchedule && joinSchedule.running),
+      lastResult: joinSchedule && joinSchedule.running ? joinSchedule.lastResult : 'saved',
+      savedAt: Date.now()
+    };
+    joinSchedule = next;
+    meetLinkInput.value = url;
+    await storageSet({ [SCHEDULE_KEY]: next });
+    renderCountdown();
+    return next;
+  }
+
+  async function saveAutoChat() {
+    await storageSet({ [AUTO_CHAT_KEY]: autoChat });
+    renderChatRules();
+  }
+
+  async function loadJoinSettings() {
+    const stored = await storageGet([SCHEDULE_KEY, AUTO_CHAT_KEY]);
+    joinSchedule = stored[SCHEDULE_KEY] || null;
+    const chat = stored[AUTO_CHAT_KEY] || {};
+    autoChat = {
+      enabled: Boolean(chat.enabled),
+      rules: Array.isArray(chat.rules) ? chat.rules : []
+    };
+    if (joinSchedule && joinSchedule.url) meetLinkInput.value = joinSchedule.url;
+    if (joinSchedule && joinSchedule.timeLocal) joinTimeInput.value = joinSchedule.timeLocal;
+    else if (!joinTimeInput.value) {
+      joinTimeInput.value = toDatetimeLocalValue(Date.now() + 10 * 60 * 1000);
+    }
+    if (!autoChatClock.value) {
+      const soon = new Date(Date.now() + 15 * 60 * 1000);
+      autoChatClock.value = `${String(soon.getHours()).padStart(2, '0')}:${String(soon.getMinutes()).padStart(2, '0')}`;
+    }
+    renderJoinPanel();
+    startCountdownTicker();
   }
 
   function renderAll() {
@@ -937,6 +1151,99 @@ ${rows.join('\n')}
     applyKeepMuted(keepMutedToggle.checked);
   });
 
+  autoChatWhen.addEventListener('change', () => {
+    renderJoinPanel();
+  });
+
+  autoChatToggle.addEventListener('change', () => {
+    autoChat.enabled = autoChatToggle.checked;
+    saveAutoChat();
+  });
+
+  addChatRuleBtn.addEventListener('click', () => {
+    const text = autoChatText.value.replace(/\s+/g, ' ').trim();
+    if (!text) {
+      showToast('Enter a chat message');
+      return;
+    }
+    const when = autoChatWhen.value;
+    const rule = {
+      id: `chat_${Date.now()}`,
+      text,
+      when
+    };
+    if (when === 'after') {
+      const minutes = Number(autoChatMinutes.value);
+      if (!Number.isFinite(minutes) || minutes < 0) {
+        showToast('Enter minutes');
+        return;
+      }
+      rule.minutes = Math.min(720, Math.floor(minutes));
+    }
+    if (when === 'clock') {
+      if (!autoChatClock.value) {
+        showToast('Choose a time');
+        return;
+      }
+      rule.time = autoChatClock.value;
+    }
+    autoChat.rules.push(rule);
+    autoChatText.value = '';
+    saveAutoChat();
+    showToast('Message saved');
+  });
+
+  saveJoinBtn.addEventListener('click', async () => {
+    const saved = await saveJoinForm();
+    if (!saved) return;
+    if (saved.running) {
+      const response = await sendRuntimeMessage({ type: 'ARM_JOIN' });
+      if (response && response.schedule) joinSchedule = response.schedule;
+    }
+    showToast('Link and time saved');
+  });
+
+  runJoinBtn.addEventListener('click', async () => {
+    const saved = await saveJoinForm();
+    if (!saved) return;
+    if (saved.joinAt <= Date.now()) {
+      showToast('Choose a join time in the future');
+      return;
+    }
+    const response = await sendRuntimeMessage({ type: 'ARM_JOIN' });
+    if (!response || !response.success) {
+      showToast((response && response.error) || 'Could not start countdown');
+      return;
+    }
+    joinSchedule = response.schedule;
+    renderJoinPanel();
+    showToast('Countdown started');
+  });
+
+  stopJoinBtn.addEventListener('click', async () => {
+    const response = await sendRuntimeMessage({ type: 'STOP_JOIN' });
+    if (response && response.schedule) joinSchedule = response.schedule;
+    else if (joinSchedule) joinSchedule = { ...joinSchedule, running: false, lastResult: 'stopped' };
+    renderJoinPanel();
+    showToast('Countdown stopped');
+  });
+
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local') return;
+    if (changes[SCHEDULE_KEY]) {
+      joinSchedule = changes[SCHEDULE_KEY].newValue || null;
+      if (activePanel === 'join') renderJoinPanel();
+    }
+    if (changes[AUTO_CHAT_KEY] && changes[AUTO_CHAT_KEY].newValue) {
+      const chat = changes[AUTO_CHAT_KEY].newValue;
+      autoChat = {
+        enabled: Boolean(chat.enabled),
+        rules: Array.isArray(chat.rules) ? chat.rules : []
+      };
+      if (activePanel === 'join') renderJoinPanel();
+    }
+  });
+
   async function initPopup() {
     const storedMute = await new Promise((resolve) => {
       chrome.storage.local.get([KEEP_MUTED_KEY], (result) => {
@@ -944,6 +1251,7 @@ ${rows.join('\n')}
       });
     });
     keepMutedToggle.checked = storedMute;
+    await loadJoinSettings();
     const tabs = await new Promise((resolve) => {
       chrome.tabs.query({ active: true, currentWindow: true }, (result) => {
         resolve(result || []);

@@ -14,7 +14,12 @@
   const SCAN_THROTTLE_MS = 120;
   const HEALTH_CHECK_MS = 1500;
   const KEEP_MUTED_KEY = 'meet_keep_muted';
+  const SCHEDULE_KEY = 'meet_join_schedule';
+  const AUTO_CHAT_KEY = 'meet_auto_chat';
+  const AUTO_CHAT_STATE_KEY = 'meet_auto_chat_state';
   const MUTE_COOLDOWN_MS = 700;
+  const JOIN_CLICK_COOLDOWN_MS = 2000;
+  const CHAT_SEND_GAP_MS = 1600;
   const NEW_BLOCK_MERGE_WINDOW_MS = 8000;
 
   // Selector ưu tiên và dự phòng cho cấu trúc DOM của Google Meet
@@ -85,6 +90,12 @@
   let keepMuted = false;
   let lastMuteClickAt = 0;
   let muteTimer = null;
+  let joinSchedule = null;
+  let autoChat = { enabled: false, rules: [] };
+  let autoChatState = { roomId: '', joinedAt: 0, sentIds: [] };
+  let lastJoinClickAt = 0;
+  let chatSendBusy = false;
+  let lastChatSendAt = 0;
 
   // Ánh xạ DOM block -> thông tin entry đã ghi để cập nhật đúng dòng đang nói
   let blockTrackMap = new WeakMap();
@@ -608,7 +619,7 @@
   /**
    * Tạo entry mới
    */
-  function createEntry(speaker, text, avatarUrl) {
+  function createEntry(speaker, text, avatarUrl, sourceText, minuteBase) {
     const now = Date.now();
     entryCounter += 1;
     return {
@@ -616,10 +627,87 @@
       timestamp: formatLocalTime(new Date(now)),
       speaker,
       text,
+      sourceText: sourceText || text,
+      minuteBase: minuteBase || '',
       avatarUrl: avatarUrl || '',
       createdAt: now,
       updatedAt: now
     };
+  }
+
+  function minuteKey(ms) {
+    const date = new Date(ms);
+    return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}-${date.getHours()}-${date.getMinutes()}`;
+  }
+
+  function sameMinute(entry, now) {
+    return Boolean(entry && entry.createdAt) && minuteKey(entry.createdAt) === minuteKey(now);
+  }
+
+  function cleanCaption(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Phần còn lại nếu fullText bắt đầu bằng baseText. null nếu không phải phần nối tiếp.
+   */
+  function remainderAfterBase(fullText, baseText) {
+    const full = cleanCaption(fullText);
+    const base = cleanCaption(baseText);
+    if (!base) return full;
+    if (full === base) return '';
+    if (full.startsWith(base)) {
+      return full.slice(base.length).replace(/^[\s,.;:!?…–-]+/, '').trim();
+    }
+
+    const baseWords = normalizeText(base).split(' ').filter(Boolean);
+    const fullWords = full.split(/\s+/).filter(Boolean);
+    if (baseWords.length === 0 || fullWords.length < baseWords.length) return null;
+
+    for (let i = 0; i < baseWords.length; i += 1) {
+      if (normalizeText(fullWords[i]) !== baseWords[i]) return null;
+    }
+    return fullWords.slice(baseWords.length).join(' ').replace(/^[\s,.;:!?…–-]+/, '').trim();
+  }
+
+  /**
+   * Tách phần thuộc phút hiện tại khi block còn nguyên hoặc đã bị Meet cắt đầu.
+   */
+  function splitVisibleMinute(visibleText, minuteBase) {
+    const visible = cleanCaption(visibleText);
+    const base = cleanCaption(minuteBase);
+    if (!base) return { base: '', text: visible };
+
+    const direct = remainderAfterBase(visible, base);
+    if (direct !== null) {
+      if (!direct) return { base: visible, text: '' };
+      const visibleWords = visible.split(/\s+/).filter(Boolean);
+      const directWords = direct.split(/\s+/).filter(Boolean);
+      const prefix = visibleWords.slice(0, Math.max(0, visibleWords.length - directWords.length)).join(' ');
+      return { base: prefix || base, text: direct };
+    }
+
+    const visibleWords = visible.split(/\s+/).filter(Boolean);
+    const baseWords = normalizeText(base).split(' ').filter(Boolean);
+    let best = 0;
+    const max = Math.min(visibleWords.length, baseWords.length);
+    for (let len = max; len >= 2; len -= 1) {
+      const baseTail = baseWords.slice(baseWords.length - len).join(' ');
+      const visibleHead = visibleWords.slice(0, len).map((word) => normalizeText(word)).join(' ');
+      if (baseTail === visibleHead && baseTail.length >= 8) {
+        best = len;
+        break;
+      }
+    }
+
+    return {
+      base: visibleWords.slice(0, best).join(' '),
+      text: visibleWords.slice(best).join(' ').trim()
+    };
+  }
+
+  function captionSource(entry) {
+    return (entry && (entry.sourceText || entry.text)) || '';
   }
 
   function assignAvatar(entry, avatarUrl) {
@@ -645,13 +733,15 @@
           return avatarChanged;
         }
 
-        // Xử lý nếu Google Meet cắt bớt câu cũ ở đầu block quá dài
-        const evictedPrefix = detectEvictedPrefix(tracked.lastRawText, text);
-        if (evictedPrefix) {
-          existing.text = evictedPrefix;
-          existing.updatedAt = now;
-
-          const nextEntry = createEntry(speaker, text, photo);
+        // Sang phút mới: giữ dòng cũ, dòng mới chỉ lấy phần chữ vừa xuất hiện
+        if (!sameMinute(existing, now)) {
+          const parts = splitVisibleMinute(text, tracked.lastRawText);
+          if (!parts.text) {
+            tracked.lastRawText = text;
+            existing.sourceText = text;
+            return avatarChanged;
+          }
+          const nextEntry = createEntry(speaker, parts.text, photo, text, parts.base || tracked.lastRawText);
           entries.push(nextEntry);
           blockTrackMap.set(blockEl, {
             entryId: nextEntry.id,
@@ -661,16 +751,75 @@
           return true;
         }
 
-        // Nếu vẫn là câu đang nói dở -> cập nhật dòng hiện tại
-        if (isSameUtteranceUpdate(existing.text, text, now - existing.updatedAt, true)) {
-          existing.text = text;
+        // Xử lý nếu Google Meet cắt bớt câu cũ ở đầu block quá dài
+        const evictedPrefix = detectEvictedPrefix(tracked.lastRawText, text);
+        if (evictedPrefix) {
+          const minuteBase = existing.minuteBase || '';
+          if (!minuteBase) {
+            existing.text = evictedPrefix;
+            existing.sourceText = tracked.lastRawText;
+            existing.updatedAt = now;
+
+            const nextEntry = createEntry(speaker, text, photo, text, '');
+            entries.push(nextEntry);
+            blockTrackMap.set(blockEl, {
+              entryId: nextEntry.id,
+              lastRawText: text,
+              speaker
+            });
+            return true;
+          }
+
+          const recordedMinute = remainderAfterBase(tracked.lastRawText, minuteBase) || existing.text;
+          const parts = splitVisibleMinute(text, minuteBase);
+          const continues = parts.text && (
+            normalizeText(parts.text).startsWith(normalizeText(recordedMinute))
+            || isSameUtteranceUpdate(recordedMinute, parts.text, now - existing.updatedAt, true)
+          );
+
+          if (!parts.text || continues) {
+            existing.text = parts.text || recordedMinute || existing.text;
+            existing.minuteBase = parts.base;
+            existing.sourceText = text;
+            existing.updatedAt = now;
+            tracked.lastRawText = text;
+            return true;
+          }
+
+          existing.text = recordedMinute || existing.text;
+          existing.sourceText = tracked.lastRawText;
+          existing.updatedAt = now;
+
+          const nextEntry = createEntry(speaker, parts.text, photo, text, parts.base);
+          entries.push(nextEntry);
+          blockTrackMap.set(blockEl, {
+            entryId: nextEntry.id,
+            lastRawText: text,
+            speaker
+          });
+          return true;
+        }
+
+        // Nếu vẫn là câu đang nói dở -> cập nhật dòng hiện tại, chỉ phần của phút này
+        if (isSameUtteranceUpdate(captionSource(existing), text, now - existing.updatedAt, true)) {
+          const parts = splitVisibleMinute(text, existing.minuteBase || '');
+          if (parts.text) existing.text = parts.text;
+          if (parts.base || !existing.minuteBase) existing.minuteBase = parts.base;
+          existing.sourceText = text;
           existing.updatedAt = now;
           tracked.lastRawText = text;
           return true;
         }
 
         // Block DOM bị tái sử dụng cho câu hoàn toàn mới -> tạo dòng mới
-        const newEntry = createEntry(speaker, text, photo);
+        const fresh = splitVisibleMinute(text, existing.minuteBase || '');
+        const freshText = fresh.base ? fresh.text : text;
+        if (!freshText) {
+          tracked.lastRawText = text;
+          existing.sourceText = text;
+          return avatarChanged;
+        }
+        const newEntry = createEntry(speaker, freshText, photo, text, fresh.base);
         entries.push(newEntry);
         blockTrackMap.set(blockEl, {
           entryId: newEntry.id,
@@ -687,7 +836,8 @@
       const candidate = entries[i];
       if (candidate.speaker !== speaker) continue;
 
-      const normCand = normalizeText(candidate.text);
+      const source = captionSource(candidate);
+      const normCand = normalizeText(source);
       const normNew = normalizeText(text);
 
       // Trùng khớp hoàn toàn -> chỉ ánh xạ lại DOM block, không tạo dòng trùng
@@ -700,11 +850,36 @@
         return assignAvatar(candidate, photo);
       }
 
-      // Chỉ gộp cập nhật vào dòng gần nhất của người đó (trong 2 dòng cuối)
-      if (i >= entries.length - 2 && isSameUtteranceUpdate(candidate.text, text, now - candidate.updatedAt, false)) {
+      // Sang phút mới thì không gộp vào dòng của phút trước
+      if (!sameMinute(candidate, now) && i === entries.length - 1) {
+        const parts = splitVisibleMinute(text, source);
+        if (!parts.text) {
+          blockTrackMap.set(blockEl, {
+            entryId: candidate.id,
+            lastRawText: text,
+            speaker
+          });
+          candidate.sourceText = text;
+          return assignAvatar(candidate, photo);
+        }
+        const nextEntry = createEntry(speaker, parts.text, photo, text, parts.base || source);
+        entries.push(nextEntry);
+        blockTrackMap.set(blockEl, {
+          entryId: nextEntry.id,
+          lastRawText: text,
+          speaker
+        });
+        return true;
+      }
+
+      // Chỉ gộp cập nhật vào dòng gần nhất của người đó (trong 2 dòng cuối), và chỉ trong cùng phút
+      if (sameMinute(candidate, now) && i >= entries.length - 2 && isSameUtteranceUpdate(source, text, now - candidate.updatedAt, false)) {
         // Tránh ghi đè bản dài đầy đủ bằng đoạn ngắn hơn bị cắt cũ
         if (!(normCand.startsWith(normNew) && normNew.length < normCand.length)) {
-          candidate.text = text;
+          const parts = splitVisibleMinute(text, candidate.minuteBase || '');
+          if (parts.text) candidate.text = parts.text;
+          if (parts.base || !candidate.minuteBase) candidate.minuteBase = parts.base;
+          candidate.sourceText = text;
           candidate.updatedAt = now;
         }
         assignAvatar(candidate, photo);
@@ -718,7 +893,7 @@
     }
 
     // Đổi người nói hoặc sang câu mới -> tạo dòng mới với mốc thời gian thực
-    const newEntry = createEntry(speaker, text, photo);
+    const newEntry = createEntry(speaker, text, photo, text, '');
     entries.push(newEntry);
     blockTrackMap.set(blockEl, {
       entryId: newEntry.id,
@@ -1406,6 +1581,198 @@
     });
   }
 
+  function controlLabel(el) {
+    return String((el && (el.getAttribute('aria-label') || el.textContent)) || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function visibleControls() {
+    return [...document.querySelectorAll('button, [role="button"], textarea, [contenteditable="true"]')]
+      .filter((el) => isElementVisible(el));
+  }
+
+  function findJoinButton() {
+    const pattern = /join now|ask to join|tham gia ngay|yêu cầu tham gia|switch here|chuyển sang đây/i;
+    for (const el of visibleControls()) {
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const label = controlLabel(el);
+      if (pattern.test(label)) return el;
+    }
+    return null;
+  }
+
+  function isInCall() {
+    if (findJoinButton()) return false;
+    const pattern = /leave call|rời cuộc gọi|turn off microphone|turn on microphone|tắt micrô|bật micrô|tắt microphone|bật microphone/i;
+    for (const el of visibleControls()) {
+      if (pattern.test(controlLabel(el))) return true;
+    }
+    return false;
+  }
+
+  function savedRoomId() {
+    return joinSchedule && joinSchedule.url ? getRoomIdFromUrl(joinSchedule.url) : null;
+  }
+
+  function scheduleMatchesRoom() {
+    const roomId = savedRoomId();
+    return Boolean(roomId && currentRoomId && roomId === currentRoomId);
+  }
+
+  function clickJoinIfNeeded() {
+    if (!scheduleMatchesRoom()) return;
+    if (!joinSchedule.autoJoinUntil || Date.now() > joinSchedule.autoJoinUntil) return;
+    if (Date.now() - lastJoinClickAt < JOIN_CLICK_COOLDOWN_MS) return;
+    const button = findJoinButton();
+    if (!button) return;
+    lastJoinClickAt = Date.now();
+    button.click();
+  }
+
+  function findChatButton() {
+    const pattern = /chat with everyone|trò chuyện với mọi người|^chat$|tin nhắn trong cuộc gọi/i;
+    for (const el of visibleControls()) {
+      const label = controlLabel(el);
+      if (!pattern.test(label)) continue;
+      if (el.getAttribute('aria-pressed') === 'true') return null;
+      return el;
+    }
+    return null;
+  }
+
+  function findChatInput() {
+    const pattern = /send a message|gửi tin nhắn|send message/i;
+    const fields = [...document.querySelectorAll('textarea, input[type="text"], [contenteditable="true"]')];
+    for (const field of fields) {
+      if (!isElementVisible(field)) continue;
+      const label = `${field.getAttribute('aria-label') || ''} ${field.getAttribute('placeholder') || ''}`;
+      if (pattern.test(label)) return field;
+    }
+    return null;
+  }
+
+  function findSendButton() {
+    const pattern = /^(send|send a message|gửi|gửi tin nhắn)$/i;
+    for (const el of visibleControls()) {
+      if (el.tagName === 'TEXTAREA') continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      if (pattern.test(controlLabel(el))) return el;
+    }
+    return null;
+  }
+
+  function setFieldValue(field, value) {
+    field.focus();
+    if (field.isContentEditable) {
+      field.textContent = value;
+      field.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+      return;
+    }
+    const proto = field instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (descriptor && descriptor.set) descriptor.set.call(field, value);
+    else field.value = value;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function wait(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function sendMeetChat(text) {
+    let input = findChatInput();
+    if (!input) {
+      const chatButton = findChatButton();
+      if (chatButton) chatButton.click();
+      for (let i = 0; i < 12 && !input; i += 1) {
+        await wait(250);
+        input = findChatInput();
+      }
+    }
+    if (!input) return false;
+
+    setFieldValue(input, text);
+    await wait(200);
+    const sendButton = findSendButton();
+    if (sendButton) {
+      sendButton.click();
+    } else {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+    }
+    await wait(300);
+    const leftover = input.isContentEditable ? input.textContent : input.value;
+    return !String(leftover || '').trim();
+  }
+
+  function ruleIsDue(rule, joinedAt, now) {
+    if (!rule || !rule.text) return false;
+    if (rule.when === 'join') return now - joinedAt >= 2000;
+    if (rule.when === 'after') {
+      const minutes = Number(rule.minutes) || 0;
+      return now - joinedAt >= minutes * 60 * 1000;
+    }
+    if (rule.when === 'clock' && rule.time) {
+      const parts = String(rule.time).split(':');
+      const target = new Date(joinedAt);
+      target.setHours(Number(parts[0]) || 0, Number(parts[1]) || 0, 0, 0);
+      if (target.getTime() < joinedAt) return false;
+      return now >= target.getTime();
+    }
+    return false;
+  }
+
+  function saveAutoChatState() {
+    chrome.storage.local.set({ [AUTO_CHAT_STATE_KEY]: autoChatState });
+  }
+
+  async function tickAutoChat() {
+    if (!autoChat.enabled || !scheduleMatchesRoom() || !isInCall()) return;
+    if (chatSendBusy || Date.now() - lastChatSendAt < CHAT_SEND_GAP_MS) return;
+
+    const firedAt = Number(joinSchedule && joinSchedule.firedAt) || 0;
+    const staleSession = autoChatState.joinedAt && Date.now() - autoChatState.joinedAt > 8 * 60 * 60 * 1000;
+    const newScheduledJoin = firedAt && autoChatState.joinedAt && firedAt > autoChatState.joinedAt;
+    if (autoChatState.roomId !== currentRoomId || !autoChatState.joinedAt || staleSession || newScheduledJoin) {
+      autoChatState = { roomId: currentRoomId, joinedAt: Date.now(), sentIds: [] };
+      saveAutoChatState();
+    }
+
+    const sent = new Set(autoChatState.sentIds || []);
+    const due = (autoChat.rules || []).find((rule) => !sent.has(rule.id) && ruleIsDue(rule, autoChatState.joinedAt, Date.now()));
+    if (!due) return;
+
+    chatSendBusy = true;
+    try {
+      const ok = await sendMeetChat(due.text);
+      lastChatSendAt = Date.now();
+      if (ok) {
+        autoChatState.sentIds = [...sent, due.id];
+        saveAutoChatState();
+      }
+    } finally {
+      chatSendBusy = false;
+    }
+  }
+
+  function tickAutomation() {
+    clickJoinIfNeeded();
+    tickAutoChat();
+  }
+
+  function applyAutomationStorage(result) {
+    joinSchedule = result[SCHEDULE_KEY] || null;
+    const chat = result[AUTO_CHAT_KEY] || {};
+    autoChat = {
+      enabled: Boolean(chat.enabled),
+      rules: Array.isArray(chat.rules) ? chat.rules : []
+    };
+    if (result[AUTO_CHAT_STATE_KEY]) autoChatState = result[AUTO_CHAT_STATE_KEY];
+  }
+
   /**
    * Lắng nghe thông điệp từ Popup (lấy trạng thái, xóa dữ liệu)
    */
@@ -1478,6 +1845,7 @@
         }
       }
       scheduleMuteCheck();
+      tickAutomation();
     });
 
     if (document.body) {
@@ -1496,17 +1864,30 @@
         scanRoomLists();
       }
       if (keepMuted) enforceMute();
+      tickAutomation();
     }, HEALTH_CHECK_MS);
 
-    chrome.storage.local.get([KEEP_MUTED_KEY], (result) => {
+    chrome.storage.local.get([KEEP_MUTED_KEY, SCHEDULE_KEY, AUTO_CHAT_KEY, AUTO_CHAT_STATE_KEY], (result) => {
       keepMuted = Boolean(result[KEEP_MUTED_KEY]);
+      applyAutomationStorage(result);
       if (keepMuted) enforceMute();
+      tickAutomation();
     });
 
     chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName !== 'local' || !changes[KEEP_MUTED_KEY]) return;
-      keepMuted = Boolean(changes[KEEP_MUTED_KEY].newValue);
-      if (keepMuted) enforceMute();
+      if (areaName !== 'local') return;
+      if (changes[KEEP_MUTED_KEY]) {
+        keepMuted = Boolean(changes[KEEP_MUTED_KEY].newValue);
+        if (keepMuted) enforceMute();
+      }
+      if (changes[SCHEDULE_KEY] || changes[AUTO_CHAT_KEY] || changes[AUTO_CHAT_STATE_KEY]) {
+        applyAutomationStorage({
+          [SCHEDULE_KEY]: changes[SCHEDULE_KEY] ? changes[SCHEDULE_KEY].newValue : joinSchedule,
+          [AUTO_CHAT_KEY]: changes[AUTO_CHAT_KEY] ? changes[AUTO_CHAT_KEY].newValue : autoChat,
+          [AUTO_CHAT_STATE_KEY]: changes[AUTO_CHAT_STATE_KEY] ? changes[AUTO_CHAT_STATE_KEY].newValue : autoChatState
+        });
+        tickAutomation();
+      }
     });
 
     // Lưu ngay dữ liệu nếu người dùng đóng hoặc rời khỏi tab
