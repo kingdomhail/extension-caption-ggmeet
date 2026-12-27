@@ -92,31 +92,38 @@ Bản quyền © 2026 Hải Lập Trình.
 ### A. Single Purpose Description
 Copy & dán đoạn tiếng Anh sau vào ô **Single purpose description**:
 ```text
-Keep a local copy of the captions, participant names, and in-call chat already shown in the current Google Meet call, and, only when the user turns it on, click Meet's mute button so the microphone stays off.
+Keep a local copy of the captions, participant names, and in-call chat already shown in a Google Meet call, open a Meet link the user saved when their chosen join time arrives, send chat messages the user configured, and, only when the user turns it on, click Meet's mute button so the microphone stays off.
 ```
-
-*(Bản dịch Tiếng Việt để tham khảo: Tự động ghi lại, chống trùng lặp, xem trước, copy và xuất phụ đề hiển thị trực tiếp trong các cuộc họp Google Meet hoàn toàn cục bộ trên trình duyệt người dùng.)*
 
 ---
 
 ### B. Permission Justifications
 
-Copy & dán từng đoạn giải trình tương ứng cho từng quyền hiển thị trên Dashboard:
+Copy & dán từng đoạn giải trình tương ứng cho từng quyền hiển thị trên Dashboard. Mỗi ô tối đa 1000 ký tự.
 
 1. **`storage` justification:**
-   ```text
-   Used solely to store, on the user's device, caption lines, participant names, in-call chat, profile photo addresses shown by Meet, and the user's Keep mic muted on/off choice. Nothing is uploaded to the developer. The user can delete captions with Clear Data, or remove all of it by clearing the extension's Chrome data or uninstalling.
-   ```
+
+```text
+Used only to save, on the user's device in chrome.storage.local, caption lines, participant names, in-call chat, profile photo addresses already shown by Google Meet, the Keep mic muted on/off choice, the Google Meet link and join time the user saved, the countdown state, and the chat messages the user configured to send. This data is not uploaded to the developer. The user can delete a room's captions with Clear Data, or remove all stored data by clearing the extension's Chrome data or uninstalling.
+```
 
 2. **`activeTab` justification:**
-   ```text
-   Used only when the user clicks the extension toolbar icon to check whether the active tab is a Google Meet room, read the room code from the tab URL, and communicate with the active meeting tab's content script to display live recording status, preview captions, or clear the current room's transcript.
-   ```
 
-3. **Host permission / Content Script match (`https://meet.google.com/*`) justification:**
-   ```text
-   Required only on https://meet.google.com/* so the content script can read the captions, participant names, and in-call chat Google Meet is already showing, and, only when the user has enabled Keep mic muted, click Meet's on-screen mute button. The extension does not run on any other website, does not record audio, and does not use remote code.
-   ```
+```text
+Used only after the user clicks the toolbar icon, to check whether the active tab is a Google Meet room, read the room code from that tab's URL, and talk to the content script on that tab so the popup can show captions, the participant list, in-call chat, and the mute setting. It is not used to read any other tab.
+```
+
+3. **`alarms` justification:**
+
+```text
+Used only after the user saves a Google Meet link, chooses a join time, and presses Run. One alarm is set for that time so the saved Meet link can open even if the popup is closed. The alarm does not read page content and does not contact the developer. The user can cancel it with Stop.
+```
+
+4. **Host permission / Content Script match (`https://meet.google.com/*`) justification:**
+
+```text
+Limited to https://meet.google.com/*. The extension reads the captions, participant names, and in-call chat that Google Meet is already showing on that page. When the user enables Keep mic muted, it clicks Meet's existing mute button. When the user's saved join time arrives, it opens that Meet link and clicks Join if Meet is showing the pre-join screen. If the user configured chat messages, it sends only those messages in that Meet room. The extension does not run on any other site, does not record audio, and does not load remote code.
+```
 
 ---
 
